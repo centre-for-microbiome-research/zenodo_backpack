@@ -268,7 +268,12 @@ def s3_location(url):
     host = (parsed.hostname or '').lower()
     if parsed.scheme not in ('http', 'https') or parsed.query or 's3-website' in host:
         return None
-    path = urllib.parse.unquote(parsed.path).lstrip('/')
+    # Remove only the separator after the host: further leading slashes
+    # (literal or %2F-encoded) are part of the object key.
+    path = parsed.path
+    if path.startswith('/'):
+        path = path[1:]
+    path = urllib.parse.unquote(path)
     m = _S3_VIRTUAL_HOST.match(host)
     if m and not _S3_PATH_HOST.match(host):
         bucket, key = m.group('bucket'), path

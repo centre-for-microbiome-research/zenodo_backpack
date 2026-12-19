@@ -263,6 +263,9 @@ class Tests(unittest.TestCase):
         self.assertEqual(('b', 'k/x'), s3('https://s3.amazonaws.com/b/k/x'))
         self.assertEqual(('b', 'k'), s3('https://s3.us-west-2.amazonaws.com/b/k'))
         self.assertEqual(('b', 'archive;v1.tar.gz'), s3('https://b.s3.amazonaws.com/archive;v1.tar.gz'))
+        self.assertEqual(('b', '/archive.tar.gz'), s3('https://b.s3.amazonaws.com/%2Farchive.tar.gz'))
+        self.assertEqual(('b', '/archive.tar.gz'), s3('https://b.s3.amazonaws.com//archive.tar.gz'))
+        self.assertEqual(('b', '/archive.tar.gz'), s3('https://s3.amazonaws.com/b/%2Farchive.tar.gz'))
         for url in ['https://s3.amazonaws.com/b', 'https://b.s3.amazonaws.com/k?X-Amz-Signature=1',
                     'https://b.s3-website-us-east-1.amazonaws.com/k', 'https://zenodo.org/k',
                     'https://b.s3.amazonaws.com/', self.url('good')]:
