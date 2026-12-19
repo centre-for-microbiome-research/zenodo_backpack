@@ -253,6 +253,236 @@ class Tests(unittest.TestCase):
         d = self.downloader(self.metadata())
         self.assertEqual([], d.check_mirrors('10.5281/zenodo.12345'))
 
+    # --- S3 mirrors downloaded with the AWS CLI
+
+    def test_s3_location(self):
+        s3 = zenodo_backpack.s3_location
+        self.assertEqual(('singlem', 'data/x.tar.zst'), s3('https://singlem.s3.amazonaws.com/data/x.tar.zst'))
+        self.assertEqual(('my.bucket', 'a/b c'), s3('https://my.bucket.s3.ap-southeast-2.amazonaws.com/a/b%20c'))
+        self.assertEqual(('b', 'k'), s3('https://b.s3-us-west-2.amazonaws.com/k'))
+        self.assertEqual(('b', 'k/x'), s3('https://s3.amazonaws.com/b/k/x'))
+        self.assertEqual(('b', 'k'), s3('https://s3.us-west-2.amazonaws.com/b/k'))
+        self.assertEqual(('b', 'archive;v1.tar.gz'), s3('https://b.s3.amazonaws.com/archive;v1.tar.gz'))
+        self.assertEqual(('b', '/archive.tar.gz'), s3('https://b.s3.amazonaws.com/%2Farchive.tar.gz'))
+        self.assertEqual(('b', '/archive.tar.gz'), s3('https://b.s3.amazonaws.com//archive.tar.gz'))
+        self.assertEqual(('b', '/archive.tar.gz'), s3('https://s3.amazonaws.com/b/%2Farchive.tar.gz'))
+        for url in ['https://s3.amazonaws.com/b', 'https://b.s3.amazonaws.com/k?X-Amz-Signature=1',
+                    'https://b.s3-website-us-east-1.amazonaws.com/k', 'https://zenodo.org/k',
+                    'https://b.s3.amazonaws.com/', self.url('good')]:
+            self.assertIsNone(s3(url), url)
+
+    def s3_downloader(self, metadata, aws_log):
+        '''A downloader treating URLs on the local server as S3 objects in
+        bucket "bucket", downloaded with a fake AWS CLI. The fake serves
+        good/<archive> correctly, fails to copy cpfail/<archive>, reports the
+        wrong size for short/<archive> and does not have any other object.'''
+        d = self.downloader(metadata)
+        base = self.base + '/'
+        d._s3_location = lambda url: ('bucket', url[len(base):]) if url.startswith(base) else None
+        fake_dir = tempfile.mkdtemp(dir=self.tmp)
+        archive = os.path.join(fake_dir, 'archive')
+        with open(archive, 'wb') as f:
+            f.write(self.content)
+        aws = os.path.join(fake_dir, 'aws')
+        with open(aws, 'w') as f:
+            f.write('''#!{python}
+import json, os, shutil, sys
+args = sys.argv[1:]
+assert '--no-sign-request' in args
+assert 'AWS_PROFILE' not in os.environ
+with open({log!r}, 'a') as f:
+    f.write(' '.join(args[:2]) + '\\n')
+size = {size}
+if args[:2] == ['s3api', 'head-object']:
+    key = args[args.index('--key') + 1].split('/')[0]
+    if key not in ('good', 'cpfail', 'short'):
+        sys.stderr.write('An error occurred (404) when calling the HeadObject operation: Not Found\\n')
+        sys.exit(254)
+    print(json.dumps({{'ContentLength': size - 10 if key == 'short' else size}}))
+elif args[:2] == ['s3', 'cp']:
+    src, dest = [a for a in args[2:] if not a.startswith('--')]
+    if src.startswith('s3://bucket/cpfail/'):
+        with open(dest, 'wb') as f:
+            f.write(b'partial')
+        sys.stderr.write('download failed: connection reset\\n')
+        sys.exit(1)
+    shutil.copy({archive!r}, dest)
+'''.format(python=sys.executable, log=aws_log, size=len(self.content), archive=archive))
+        os.chmod(aws, 0o755)
+        d.aws_command = aws
+        return d
+
+    def aws_calls(self, aws_log):
+        if not os.path.exists(aws_log):
+            return []
+        with open(aws_log) as f:
+            return f.read().splitlines()
+
+    def test_s3_mirror_downloaded_with_aws(self):
+        aws_log = os.path.join(tempfile.mkdtemp(dir=self.tmp), 'log')
+        old_profile = os.environ.get('AWS_PROFILE')
+        os.environ['AWS_PROFILE'] = 'nonexistent'
+        try:
+            d = self.s3_downloader(self.metadata(self.mirrors_rel(self.url('good'))), aws_log)
+            with tempfile.TemporaryDirectory() as out:
+                zb = d.download_and_extract(out, '10.5281/zenodo.12345')
+                self.assertEqual(DATA_VERSION, zb.data_version_string())
+        finally:
+            if old_profile is None:
+                del os.environ['AWS_PROFILE']
+            else:
+                os.environ['AWS_PROFILE'] = old_profile
+        self.assertEqual(['s3api head-object', 's3 cp'], self.aws_calls(aws_log))
+        self.assertEqual([], self.gets())
+
+    def test_s3_mirror_inaccessible_to_aws_falls_back_to_http(self):
+        # The object can't be accessed by the AWS CLI, so it is downloaded
+        # from the same URL over HTTP instead
+        aws_log = os.path.join(tempfile.mkdtemp(dir=self.tmp), 'log')
+        d = self.s3_downloader(self.metadata(), aws_log)
+        self.download_with(d)
+        self.assertEqual(['s3api head-object'], self.aws_calls(aws_log))
+        self.assertEqual(['/zenodo/' + ARCHIVE_NAME], self.gets())
+
+    def test_s3_mirror_without_aws_cli_uses_http(self):
+        d = self.downloader(self.metadata(self.mirrors_rel(self.url('good'))))
+        base = self.base + '/'
+        d._s3_location = lambda url: ('bucket', url[len(base):]) if url.startswith(base) else None
+        d.aws_command = 'definitely-not-an-aws-cli'
+        self.download_with(d)
+        self.assertEqual(['/good/' + ARCHIVE_NAME], self.gets())
+
+    def test_s3_mirror_wrong_size_falls_back_to_next_source(self):
+        aws_log = os.path.join(tempfile.mkdtemp(dir=self.tmp), 'log')
+        d = self.s3_downloader(self.metadata(self.mirrors_rel(self.url('short'))), aws_log)
+        self.download_with(d)
+        self.assertEqual(['s3api head-object', 's3api head-object'], self.aws_calls(aws_log))
+        # zenodo source is not "in" the fake bucket, so it falls back to HTTP
+        self.assertEqual(['/zenodo/' + ARCHIVE_NAME], self.gets())
+
+    def test_s3_download_failing_part_way_croaks(self):
+        aws_log = os.path.join(tempfile.mkdtemp(dir=self.tmp), 'log')
+        d = self.s3_downloader(self.metadata(self.mirrors_rel(self.url('cpfail'))), aws_log)
+        with tempfile.TemporaryDirectory() as out:
+            with self.assertRaises(zenodo_backpack.S3DownloadException):
+                d.download_and_extract(out, '10.5281/zenodo.12345')
+        # no retry, and no fallback to other sources
+        self.assertEqual(['s3api head-object', 's3 cp'], self.aws_calls(aws_log))
+        self.assertEqual([], self.gets())
+
+    def download_with(self, d):
+        with tempfile.TemporaryDirectory() as out:
+            zb = d.download_and_extract(out, '10.5281/zenodo.12345')
+            self.assertEqual(DATA_VERSION, zb.data_version_string())
+
+    # --- update_mirrors
+
+    def updater(self, metadata, fail_on=None):
+        '''An updater whose Zenodo deposit API calls are recorded and faked.
+        The deposition has an unrelated related identifier as well as the
+        mirrors in metadata.'''
+        metadata = dict(metadata, id=12345)
+        updater = zenodo_backpack.ZenodoMirrorUpdater('token', downloader=self.downloader(metadata))
+        deposit = {'metadata': {
+            'title': 'x', 'version': DATA_VERSION,
+            'related_identifiers': [{'identifier': 'https://github.com/x/y', 'relation': 'isSupplementTo'}] +
+            list(metadata['metadata'].get('related_identifiers', []))}}
+        updater.calls = calls = []
+
+        def api(method, path, json=None):
+            calls.append((method, path))
+            if fail_on == (method, path):
+                raise zenodo_backpack.ZenodoEditException('fake failure')
+            if method == 'GET':
+                return deposit
+            if method == 'PUT':
+                deposit['metadata'] = json['metadata']
+                return deposit
+            if path.endswith('/publish'):
+                return deposit
+            return None
+        updater._api = api
+        updater.deposit = deposit
+        return updater
+
+    def test_update_mirrors_add(self):
+        u = self.updater(self.metadata(self.mirrors_rel(self.url('good'))))
+        other = self.url('good') + '?other'
+        mirrors = u.update_mirrors('10.5281/zenodo.12345', add=[other, self.url('good')])
+        self.assertEqual([self.url('good'), other], mirrors)
+        dep = 'deposit/depositions/12345'
+        self.assertEqual([('POST', dep + '/actions/edit'), ('GET', dep), ('PUT', dep),
+                          ('POST', dep + '/actions/publish')], u.calls)
+        related = u.deposit['metadata']['related_identifiers']
+        self.assertEqual('https://github.com/x/y', related[0]['identifier'])
+        self.assertEqual({'identifier': other, 'relation': 'isIdenticalTo', 'scheme': 'url'}, related[-1])
+        # the added mirror was checked by downloading it
+        self.assertEqual(['/good/' + ARCHIVE_NAME + '?other'], self.gets())
+
+    def test_update_mirrors_remove(self):
+        u = self.updater(self.metadata(self.mirrors_rel(self.url('good'), self.url('missing'))))
+        mirrors = u.update_mirrors('10.5281/zenodo.12345', remove=[self.url('missing')])
+        self.assertEqual([self.url('good')], mirrors)
+        self.assertEqual(['https://github.com/x/y', self.url('good')],
+                         [r['identifier'] for r in u.deposit['metadata']['related_identifiers']])
+        self.assertEqual([], self.gets())
+
+    def test_update_mirrors_no_change(self):
+        u = self.updater(self.metadata(self.mirrors_rel(self.url('good'))))
+        self.assertEqual([self.url('good')], u.update_mirrors(
+            '10.5281/zenodo.12345', add=[self.url('good')], remove=[self.url('missing')]))
+        self.assertEqual([], u.calls)
+
+    def test_update_mirrors_failed_check(self):
+        u = self.updater(self.metadata())
+        with self.assertRaises(zenodo_backpack.MirrorCheckFailedException):
+            u.update_mirrors('10.5281/zenodo.12345', add=[self.url('corrupt')])
+        self.assertEqual([], u.calls)
+        # unless checks are turned off
+        u.update_mirrors('10.5281/zenodo.12345', add=[self.url('corrupt')], check=False)
+        self.assertEqual(4, len(u.calls))
+
+    def test_update_mirrors_dry_run(self):
+        u = self.updater(self.metadata())
+        self.assertEqual([self.url('good')], u.update_mirrors(
+            '10.5281/zenodo.12345', add=[self.url('good')], dry_run=True))
+        self.assertEqual([], u.calls)
+
+    def test_update_mirrors_failure_discards_edit(self):
+        dep = 'deposit/depositions/12345'
+        u = self.updater(self.metadata(), fail_on=('POST', dep + '/actions/publish'))
+        with self.assertRaises(zenodo_backpack.ZenodoEditException):
+            u.update_mirrors('10.5281/zenodo.12345', add=[self.url('good')], check=False)
+        self.assertEqual(('POST', dep + '/actions/discard'), u.calls[-1])
+
+    def test_api_url_used_for_record_lookups(self):
+        urls = []
+
+        class Response:
+            text = '{"hits": {"hits": [{"id": 7, "metadata": {"version": "0.1"}, "files": []}]}}'
+
+        def fake_get(url, **kwargs):
+            urls.append(url)
+            return Response()
+        real_get = zenodo_backpack.requests.get
+        zenodo_backpack.requests.get = fake_get
+        try:
+            u = zenodo_backpack.ZenodoMirrorUpdater('token', api_url='https://sandbox.zenodo.org/api/')
+            d = u.downloader
+            # sandbox DOIs are not registered, so are not resolved through doi.org
+            self.assertEqual('123', d._retrieve_record_ID('10.5072/zenodo.123'))
+            d._retrieve_record_json('123')
+            d._retrieve_record_metadata('123', '0.1')
+        finally:
+            zenodo_backpack.requests.get = real_get
+        self.assertEqual(['https://sandbox.zenodo.org/api/records/123',
+                          'https://sandbox.zenodo.org/api/records/123/versions'], urls)
+        self.assertEqual('https://sandbox.zenodo.org/api', u.api_url)
+
+    def test_update_mirrors_requires_token(self):
+        with self.assertRaises(zenodo_backpack.ZenodoEditException):
+            zenodo_backpack.ZenodoMirrorUpdater(None)
+
 
 if __name__ == '__main__':
     unittest.main()

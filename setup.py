@@ -17,7 +17,9 @@ setup(
         'zstd': ['zstandard; python_version < "3.14"'],
     },
     author=['Alex Chklovski','Ben Woodcroft'],
-    scripts=['bin/zenodo_backpack'],
+    entry_points={
+        'console_scripts': ['zenodo_backpack=zenodo_backpack.main:main'],
+    },
     author_email='chklovski@gmail.com',
     description='Manage data bundled with bioinformatic software through Zenodo DOI integration',
     long_description=readme,

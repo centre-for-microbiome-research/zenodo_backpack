@@ -59,7 +59,13 @@ To add a mirror:
    ```
    zenodo_backpack check-mirrors --doi <MY.DOI/111> --mirror https://example.org/path/to/my.zb.tar.gz
    ```
-3. Edit the Zenodo record and add a *Related work* entry with relation **Is identical to**, the mirror URL as identifier, and scheme URL. Published records' metadata can be edited without creating a new version, so mirrors can be added or removed at any time. Each version has its own metadata, so add the mirror to every version it serves.
+3. Add the mirror to the Zenodo record. Published records' metadata can be edited without creating a new version, so mirrors can be added or removed at any time. Each version has its own metadata, so add the mirror to every version it serves. Either:
+   * use `update-mirrors`, which checks the mirror again (`--no-check` to skip, `--size-only` to only compare sizes) and then edits and republishes the record. This needs a Zenodo [personal access token](https://zenodo.org/account/settings/applications/tokens/new/) with the `deposit:write` and `deposit:actions` scopes, from an owner of the record, in the `ZENODO_TOKEN` environment variable or a file given by `--token-file`:
+     ```
+     zenodo_backpack update-mirrors --doi <MY.DOI/111> --add https://example.org/path/to/my.zb.tar.gz
+     ```
+     Use `--remove <URL>` to remove a mirror, `--version-of-data` to edit a version other than the newest, and `--dry-run` to see what would change. New mirrors are listed after existing ones.
+   * or edit the record on the Zenodo website, adding a *Related work* entry with relation **Is identical to**, the mirror URL as identifier, and scheme URL.
 4. Optionally, check the mirrors now listed in the record (add `--version-of-data` for a version other than the newest):
    ```
    zenodo_backpack check-mirrors --doi <MY.DOI/111>
@@ -67,6 +73,8 @@ To add a mirror:
    `--size-only` compares sizes only, without downloading. `check-mirrors` exits non-zero if any mirror fails.
 
 When downloading, mirrors are tried first, in the order they are listed in the record, then Zenodo. A source is skipped if it is unreachable, reports the wrong size, or serves a file whose md5sum doesn't match the Zenodo record. Use `--no-mirrors` (or `use_mirrors=False` in the API) to download from Zenodo only.
+
+Mirrors on AWS S3 (URLs like `https://BUCKET.s3.amazonaws.com/KEY`) are downloaded with `aws s3 cp --no-sign-request` if the [AWS CLI](https://aws.amazon.com/cli/) is installed, which is usually much faster than a single HTTP download. No AWS credentials are needed, but the object must be publicly readable. If the AWS CLI is not installed or cannot access the object, the same URL is downloaded over HTTP instead. If `aws s3 cp` fails part way through, the download stops with an error rather than falling back.
 
 ## API Usage
 
@@ -103,6 +111,11 @@ Mirrors listed in the Zenodo record are used in preference to Zenodo (see [Mirro
 ```
 results = backpack_downloader.check_mirrors('MY.DOI/111111', mirrors=['https://example.org/my.zb.tar.gz'])
 print([(r.url, r.status, r.detail) for r in results])
+```
+and added to or removed from a published record (requires a Zenodo personal access token):
+```
+updater = zenodo_backpack.ZenodoMirrorUpdater(os.environ['ZENODO_TOKEN'])
+mirrors = updater.update_mirrors('MY.DOI/111111', add=['https://example.org/my.zb.tar.gz'])
 ```
 
 ### Read a backpack that is already downloaded
