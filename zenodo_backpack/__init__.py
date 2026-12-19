@@ -10,6 +10,9 @@ import tarfile
 import tempfile
 import sys
 import gzip
+import re
+import subprocess
+import urllib.parse
 
 from .version import __version__
 
@@ -31,6 +34,11 @@ class DownloadSizeMismatchException(Exception):
     pass
 
 class MirrorCheckFailedException(Exception):
+    pass
+
+class S3DownloadException(Exception):
+    '''An aws s3 cp download failed after it had started. This is not
+    retried or fallen back from, since the source was reachable.'''
     pass
 
 class ZenodoEditException(Exception):
@@ -241,6 +249,37 @@ class ZenodoMirrorUpdater:
         return r.json()
 
 
+# Virtual-hosted style, e.g. https://bucket.s3.amazonaws.com/key or
+# https://bucket.s3.ap-southeast-2.amazonaws.com/key
+_S3_VIRTUAL_HOST = re.compile(r'^(?P<bucket>[a-z0-9][a-z0-9.\-]*?)\.s3(?:[.\-][a-z0-9.\-]+)?\.amazonaws\.com$')
+# Path style, e.g. https://s3.amazonaws.com/bucket/key or https://s3.us-west-2.amazonaws.com/bucket/key
+_S3_PATH_HOST = re.compile(r'^s3(?:[.\-][a-z0-9.\-]+)?\.amazonaws\.com$')
+
+
+def s3_location(url):
+    '''Return (bucket, key) if url is a plain HTTP(S) URL of an AWS S3 object,
+    otherwise None. URLs with a query string (e.g. presigned URLs) and S3
+    website endpoints are not treated as S3 objects.'''
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme not in ('http', 'https') or parsed.query or 's3-website' in host:
+        return None
+    path = urllib.parse.unquote(parsed.path).lstrip('/')
+    m = _S3_VIRTUAL_HOST.match(host)
+    if m and not _S3_PATH_HOST.match(host):
+        bucket, key = m.group('bucket'), path
+    elif _S3_PATH_HOST.match(host) and '/' in path:
+        bucket, key = path.split('/', 1)
+    else:
+        return None
+    if not bucket or not key or key.endswith('/'):
+        return None
+    return bucket, key
+
+
 class MirrorCheckResult:
     '''Result of checking one mirror URL against a Zenodo record.'''
     def __init__(self, url, status, detail=''):
@@ -393,6 +432,10 @@ def acquire(path=None, env_var_name=None, md5sum=False, version=None):
 
 
 class ZenodoBackpackDownloader:
+
+    # The AWS CLI, used to download from S3 URLs when available, since it is
+    # usually much faster than a single HTTP stream.
+    aws_command = 'aws'
 
     def download_and_extract(self, directory, doi, check_version=True, progress_bar=False, download_retries=3, version=None,
                              use_mirrors=True):
@@ -795,6 +838,11 @@ class ZenodoBackpackDownloader:
                 os.remove(out_file)
                 existing_size = 0
 
+        location = self._s3_location(file_url)
+        if location is not None and self._download_with_aws(
+                location, file_url, out_file, progress_bar=progress_bar, expected_size=expected_size):
+            return
+
         headers = {}
         if existing_size > 0:
             headers['Range'] = 'bytes={}-'.format(existing_size)
@@ -846,6 +894,71 @@ class ZenodoBackpackDownloader:
             finally:
                 if bar is not None:
                     bar.close()
+
+    def _s3_location(self, url):
+        return s3_location(url)
+
+    def _aws_env(self):
+        # Requests are unsigned, so no credentials are needed. Ignore any
+        # configured profile, which may not exist or may require a login.
+        env = dict(os.environ)
+        for var in ('AWS_PROFILE', 'AWS_DEFAULT_PROFILE'):
+            env.pop(var, None)
+        return env
+
+    def _download_with_aws(self, location, file_url, out_file, progress_bar=False, expected_size=None):
+        """Download an S3 object with aws s3 cp --no-sign-request.
+
+        Returns False, without downloading, if the AWS CLI is not available or
+        cannot access the object, so that the caller can fall back to HTTP.
+        Raises DownloadSizeMismatchException if the object is not the expected
+        size, and S3DownloadException if the download fails once started.
+        Returns True on success."""
+        aws = shutil.which(self.aws_command)
+        if aws is None:
+            logging.debug('AWS CLI ({}) not found, downloading {} over HTTP'.format(self.aws_command, file_url))
+            return False
+        bucket, key = location
+        s3_url = 's3://{}/{}'.format(bucket, key)
+        env = self._aws_env()
+
+        try:
+            head = subprocess.run(
+                [aws, 's3api', 'head-object', '--no-sign-request', '--bucket', bucket, '--key', key,
+                 '--output', 'json'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env, timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            logging.warning('Could not run AWS CLI for {}, falling back to HTTP: {}'.format(s3_url, e))
+            return False
+        if head.returncode != 0:
+            logging.warning('AWS CLI could not access {}, falling back to HTTP: {}'.format(
+                s3_url, head.stderr.strip()))
+            return False
+        try:
+            size = int(json.loads(head.stdout)['ContentLength'])
+        except (ValueError, KeyError, TypeError) as e:
+            logging.warning('Could not read size of {} from AWS CLI, falling back to HTTP: {}'.format(s3_url, e))
+            return False
+        if expected_size is not None and size != int(expected_size):
+            raise DownloadSizeMismatchException(
+                'Size of {} ({}) does not match expected size {}'.format(s3_url, size, expected_size))
+
+        logging.info('Downloading {} to {} with AWS CLI'.format(s3_url, out_file))
+        cmd = [aws, 's3', 'cp', '--no-sign-request', s3_url, out_file]
+        if not progress_bar:
+            cmd.append('--only-show-errors')
+        try:
+            cp = subprocess.run(cmd, stderr=subprocess.PIPE, universal_newlines=True, env=env)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise S3DownloadException('AWS CLI download of {} failed: {}'.format(s3_url, e)) from e
+        if cp.returncode != 0:
+            raise S3DownloadException('AWS CLI download of {} failed (exit status {}): {}'.format(
+                s3_url, cp.returncode, cp.stderr.strip()))
+        downloaded = os.path.getsize(out_file) if os.path.exists(out_file) else None
+        if downloaded != size:
+            raise S3DownloadException('AWS CLI download of {} has size {}, expected {}'.format(
+                s3_url, downloaded, size))
+        return True
 
     def _extract_archive(self, filepath, directory):
         """Extract a gzip or zstd compressed tar archive into directory.

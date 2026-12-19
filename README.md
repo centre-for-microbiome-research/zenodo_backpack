@@ -74,6 +74,8 @@ To add a mirror:
 
 When downloading, mirrors are tried first, in the order they are listed in the record, then Zenodo. A source is skipped if it is unreachable, reports the wrong size, or serves a file whose md5sum doesn't match the Zenodo record. Use `--no-mirrors` (or `use_mirrors=False` in the API) to download from Zenodo only.
 
+Mirrors on AWS S3 (URLs like `https://BUCKET.s3.amazonaws.com/KEY`) are downloaded with `aws s3 cp --no-sign-request` if the [AWS CLI](https://aws.amazon.com/cli/) is installed, which is usually much faster than a single HTTP download. No AWS credentials are needed, but the object must be publicly readable. If the AWS CLI is not installed or cannot access the object, the same URL is downloaded over HTTP instead. If `aws s3 cp` fails part way through, the download stops with an error rather than falling back.
+
 ## API Usage
 
 You can also import zenodo_backpack as a module: 

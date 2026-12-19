@@ -9,6 +9,8 @@ python = ">=3.6"
 tqdm = "*"
 requests = "*"
 zstandard = "*"
+# Optional: faster downloads from S3 mirrors
+awscli = "*"
 
 [pypi-dependencies]
 zenodo-backpack = {path = ".", editable = true}
