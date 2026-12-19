@@ -262,6 +262,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(('b', 'k'), s3('https://b.s3-us-west-2.amazonaws.com/k'))
         self.assertEqual(('b', 'k/x'), s3('https://s3.amazonaws.com/b/k/x'))
         self.assertEqual(('b', 'k'), s3('https://s3.us-west-2.amazonaws.com/b/k'))
+        self.assertEqual(('b', 'archive;v1.tar.gz'), s3('https://b.s3.amazonaws.com/archive;v1.tar.gz'))
         for url in ['https://s3.amazonaws.com/b', 'https://b.s3.amazonaws.com/k?X-Amz-Signature=1',
                     'https://b.s3-website-us-east-1.amazonaws.com/k', 'https://zenodo.org/k',
                     'https://b.s3.amazonaws.com/', self.url('good')]:
@@ -450,6 +451,30 @@ elif args[:2] == ['s3', 'cp']:
         with self.assertRaises(zenodo_backpack.ZenodoEditException):
             u.update_mirrors('10.5281/zenodo.12345', add=[self.url('good')], check=False)
         self.assertEqual(('POST', dep + '/actions/discard'), u.calls[-1])
+
+    def test_api_url_used_for_record_lookups(self):
+        urls = []
+
+        class Response:
+            text = '{"hits": {"hits": [{"id": 7, "metadata": {"version": "0.1"}, "files": []}]}}'
+
+        def fake_get(url, **kwargs):
+            urls.append(url)
+            return Response()
+        real_get = zenodo_backpack.requests.get
+        zenodo_backpack.requests.get = fake_get
+        try:
+            u = zenodo_backpack.ZenodoMirrorUpdater('token', api_url='https://sandbox.zenodo.org/api/')
+            d = u.downloader
+            # sandbox DOIs are not registered, so are not resolved through doi.org
+            self.assertEqual('123', d._retrieve_record_ID('10.5072/zenodo.123'))
+            d._retrieve_record_json('123')
+            d._retrieve_record_metadata('123', '0.1')
+        finally:
+            zenodo_backpack.requests.get = real_get
+        self.assertEqual(['https://sandbox.zenodo.org/api/records/123',
+                          'https://sandbox.zenodo.org/api/records/123/versions'], urls)
+        self.assertEqual('https://sandbox.zenodo.org/api', u.api_url)
 
     def test_update_mirrors_requires_token(self):
         with self.assertRaises(zenodo_backpack.ZenodoEditException):

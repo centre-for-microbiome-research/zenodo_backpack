@@ -125,7 +125,7 @@ class ZenodoMirrorUpdater:
                     ZENODO_TOKEN_ENV_VAR))
         self.token = token
         self.api_url = api_url.rstrip('/')
-        self.downloader = downloader if downloader is not None else ZenodoBackpackDownloader()
+        self.downloader = downloader if downloader is not None else ZenodoBackpackDownloader(api_url=self.api_url)
 
     def update_mirrors(self, doi, add=None, remove=None, version=None, check=True, size_only=False,
                        dry_run=False, progress_bar=False, working_directory=None):
@@ -261,7 +261,8 @@ def s3_location(url):
     otherwise None. URLs with a query string (e.g. presigned URLs) and S3
     website endpoints are not treated as S3 objects.'''
     try:
-        parsed = urllib.parse.urlparse(url)
+        # urlsplit, not urlparse, which would split ';...' off the last path segment
+        parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return None
     host = (parsed.hostname or '').lower()
@@ -436,6 +437,11 @@ class ZenodoBackpackDownloader:
     # The AWS CLI, used to download from S3 URLs when available, since it is
     # usually much faster than a single HTTP stream.
     aws_command = 'aws'
+
+    def __init__(self, api_url=ZENODO_API_URL):
+        '''api_url: base URL of the Zenodo API used to look up records, e.g.
+        https://sandbox.zenodo.org/api for the Zenodo sandbox.'''
+        self.api_url = api_url.rstrip('/')
 
     def download_and_extract(self, directory, doi, check_version=True, progress_bar=False, download_retries=3, version=None,
                              use_mirrors=True):
@@ -715,6 +721,13 @@ class ZenodoBackpackDownloader:
         """
 
         if not doi.startswith('http'):
+            if self.api_url != ZENODO_API_URL:
+                # DOIs of a non-production Zenodo (e.g. the sandbox's
+                # 10.5072/zenodo.N) are not registered, so cannot be resolved
+                # through doi.org. Use the record ID they contain instead.
+                m = re.match(r'^(?:https?://doi\.org/)?10\.\d+/zenodo\.(\d+)$', doi.strip())
+                if m:
+                    return m.group(1)
             doi = 'https://doi.org/' + doi
         try:
             logging.debug(f"Retrieving URL {doi}")
@@ -734,7 +747,7 @@ class ZenodoBackpackDownloader:
         Returns:
             json response from Zenodo API
         """
-        records_url = 'https://zenodo.org/api/records/'
+        records_url = self.api_url + '/records/'
 
         try:
             r = requests.get(records_url + recordID, timeout=15.)
@@ -750,7 +763,7 @@ class ZenodoBackpackDownloader:
         Returns:
             json response from Zenodo API
         """
-        records_url = 'https://zenodo.org/api/records/'
+        records_url = self.api_url + '/records/'
 
         try:
             r = requests.get(records_url + recordID + '/versions', timeout=15.)

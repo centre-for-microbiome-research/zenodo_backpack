@@ -124,7 +124,7 @@ def main():
     update_mirrors_arguments.add_argument('--dry_run', '--dry-run', action='store_true', default=False,
                                           help="Check mirrors and report what would change, without editing the record.")
     update_mirrors_arguments.add_argument('--api_url', '--api-url', default=zenodo_backpack.ZENODO_API_URL,
-                                          help="Zenodo API URL [default: %(default)s]")
+                                          help="Zenodo API URL, used to look up and edit the record. For the sandbox use https://sandbox.zenodo.org/api\n[default: %(default)s]")
     update_mirrors_arguments.add_argument('--working_directory', '--working-directory', default=None,
                                           help="Directory to temporarily download to when checking [default: system temporary directory]")
     update_mirrors_arguments.add_argument('--bar', help="Show graphical progress bar for download. Default: [do not show]",
