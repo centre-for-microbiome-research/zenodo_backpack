@@ -30,12 +30,22 @@ class BrokenSymlinkException(Exception):
 class DownloadSizeMismatchException(Exception):
     pass
 
+class MirrorCheckFailedException(Exception):
+    pass
+
+class ZenodoEditException(Exception):
+    pass
+
 CURRENT_ZENODO_BACKPACK_VERSION = 1
 
 # Mirrors are listed in the Zenodo record as related identifiers with this
 # relation (DataCite "IsIdenticalTo") and the URL scheme.
 MIRROR_RELATION = 'isidenticalto'
 MIRROR_SCHEME = 'url'
+
+ZENODO_API_URL = 'https://zenodo.org/api'
+# Environment variable holding a Zenodo personal access token, used to edit records
+ZENODO_TOKEN_ENV_VAR = 'ZENODO_TOKEN'
 
 # (connect, read) timeouts for downloads, in seconds
 DOWNLOAD_TIMEOUT = (15., 120.)
@@ -82,6 +92,153 @@ def mirror_urls_from_metadata(metadata):
             if identifier not in urls:
                 urls.append(identifier)
     return urls
+
+
+def _is_mirror_relation(related_identifier):
+    relation = related_identifier.get('relation')
+    if relation is None:
+        relation = (related_identifier.get('relation_type') or {}).get('id', '')
+    return str(relation).lower() == MIRROR_RELATION
+
+
+class ZenodoMirrorUpdater:
+    '''Add or remove mirrors listed in a published Zenodo record.
+
+    Mirrors are stored as related identifiers with relation "Is identical to"
+    and scheme "url". Editing the metadata of a published record does not
+    create a new version, but does require a Zenodo personal access token with
+    the deposit:write and deposit:actions scopes, belonging to an owner of the
+    record.'''
+
+    def __init__(self, token, api_url=ZENODO_API_URL, downloader=None):
+        if not token:
+            raise ZenodoEditException(
+                'A Zenodo personal access token is required to edit a record (e.g. set ${})'.format(
+                    ZENODO_TOKEN_ENV_VAR))
+        self.token = token
+        self.api_url = api_url.rstrip('/')
+        self.downloader = downloader if downloader is not None else ZenodoBackpackDownloader()
+
+    def update_mirrors(self, doi, add=None, remove=None, version=None, check=True, size_only=False,
+                       dry_run=False, progress_bar=False, working_directory=None):
+        """Add and/or remove mirror URLs in a Zenodo record, then republish it.
+
+        Parameters
+        ----------
+        doi: str
+            DOI of the Zenodo series (or of a specific version)
+        add: None or list of str
+            Mirror URLs to add. They are appended after mirrors already listed,
+            so are tried after them when downloading. URLs already listed are
+            left in place.
+        remove: None or list of str
+            Mirror URLs to remove.
+        version: None or str
+            If None, update the newest version. If specified, update that version.
+        check: bool
+            If True (the default), check that added mirrors serve exactly the
+            file in the record before editing it. Nothing is changed if any
+            check fails.
+        size_only: bool
+            When checking, only compare the size reported by the server.
+        dry_run: bool
+            If True, report what would change without editing the record.
+        progress_bar: bool
+            Show a progress bar while downloading for checks.
+        working_directory: None or str
+            Where to temporarily download to when checking.
+
+        Returns the list of mirror URLs listed in the record afterwards (or
+        that would be, if dry_run).
+        """
+        add = list(add or [])
+        remove = list(remove or [])
+        for url in add:
+            if not url.startswith(('http://', 'https://')):
+                raise ZenodoEditException('Mirror URL must start with http:// or https://: {}'.format(url))
+        overlap = set(add) & set(remove)
+        if overlap:
+            raise ZenodoEditException('Cannot both add and remove: {}'.format(', '.join(sorted(overlap))))
+
+        record_id = self.downloader._retrieve_record_ID(doi)
+        metadata, _ = self.downloader._retrieve_record_metadata(record_id, version)
+        record_id = str(metadata.get('id', record_id))
+        current = mirror_urls_from_metadata(metadata)
+
+        to_add = []
+        for url in add:
+            if url in current:
+                logging.info('Mirror already listed in record {}: {}'.format(record_id, url))
+            elif url not in to_add:
+                to_add.append(url)
+        to_remove = []
+        for url in remove:
+            if url in current:
+                to_remove.append(url)
+            else:
+                logging.warning('Mirror to remove is not listed in record {}: {}'.format(record_id, url))
+        new_mirrors = [u for u in current if u not in to_remove] + to_add
+
+        if not to_add and not to_remove:
+            logging.info('No changes to make to record {}'.format(record_id))
+            return current
+
+        if check and to_add:
+            results = self.downloader.check_mirrors(
+                doi, version=version, mirrors=to_add, size_only=size_only,
+                progress_bar=progress_bar, working_directory=working_directory)
+            failed = [r for r in results if not r.ok]
+            if failed:
+                raise MirrorCheckFailedException(
+                    'Not updating record {}, since mirror check(s) failed:\n'.format(record_id) +
+                    '\n'.join('{}: {} ({})'.format(r.url, r.status, r.detail) for r in failed))
+
+        for url in to_add:
+            logging.info('{}Adding mirror to record {}: {}'.format('[dry run] ' if dry_run else '', record_id, url))
+        for url in to_remove:
+            logging.info('{}Removing mirror from record {}: {}'.format('[dry run] ' if dry_run else '', record_id, url))
+        if dry_run:
+            return new_mirrors
+
+        deposition = 'deposit/depositions/{}'.format(record_id)
+        self._api('POST', deposition + '/actions/edit')
+        try:
+            deposit_metadata = self._api('GET', deposition)['metadata']
+            related = [
+                r for r in (deposit_metadata.get('related_identifiers') or [])
+                if not (_is_mirror_relation(r) and r.get('identifier') in to_remove)]
+            for url in to_add:
+                related.append({'identifier': url, 'relation': 'isIdenticalTo', 'scheme': MIRROR_SCHEME})
+            deposit_metadata['related_identifiers'] = related
+            self._api('PUT', deposition, json={'metadata': deposit_metadata})
+            published = self._api('POST', deposition + '/actions/publish')
+        except Exception:
+            logging.error('Failed to update record {}, discarding the edit'.format(record_id))
+            try:
+                self._api('POST', deposition + '/actions/discard')
+            except Exception as e:
+                logging.error('Could not discard the edit of record {}, it may need to be discarded '
+                              'on the Zenodo website: {}'.format(record_id, e))
+            raise
+
+        logging.info('Published updated record {}'.format(record_id))
+        if isinstance(published, dict) and 'metadata' in published:
+            return mirror_urls_from_metadata(published)
+        return new_mirrors
+
+    def _api(self, method, path, json=None):
+        url = '{}/{}'.format(self.api_url, path)
+        logging.debug('{} {}'.format(method, url))
+        try:
+            r = requests.request(method, url, json=json, timeout=60.,
+                                 headers={'Authorization': 'Bearer {}'.format(self.token)})
+        except requests.RequestException as e:
+            raise ZenodoConnectionException('Connection error during {} {}: {}'.format(method, url, e))
+        if not r.ok:
+            raise ZenodoEditException('{} {} failed with HTTP {}: {}'.format(method, url, r.status_code, r.text))
+        if not r.content:
+            return None
+        return r.json()
 
 
 class MirrorCheckResult:

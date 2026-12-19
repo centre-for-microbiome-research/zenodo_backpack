@@ -253,6 +253,90 @@ class Tests(unittest.TestCase):
         d = self.downloader(self.metadata())
         self.assertEqual([], d.check_mirrors('10.5281/zenodo.12345'))
 
+    # --- update_mirrors
+
+    def updater(self, metadata, fail_on=None):
+        '''An updater whose Zenodo deposit API calls are recorded and faked.
+        The deposition has an unrelated related identifier as well as the
+        mirrors in metadata.'''
+        metadata = dict(metadata, id=12345)
+        updater = zenodo_backpack.ZenodoMirrorUpdater('token', downloader=self.downloader(metadata))
+        deposit = {'metadata': {
+            'title': 'x', 'version': DATA_VERSION,
+            'related_identifiers': [{'identifier': 'https://github.com/x/y', 'relation': 'isSupplementTo'}] +
+            list(metadata['metadata'].get('related_identifiers', []))}}
+        updater.calls = calls = []
+
+        def api(method, path, json=None):
+            calls.append((method, path))
+            if fail_on == (method, path):
+                raise zenodo_backpack.ZenodoEditException('fake failure')
+            if method == 'GET':
+                return deposit
+            if method == 'PUT':
+                deposit['metadata'] = json['metadata']
+                return deposit
+            if path.endswith('/publish'):
+                return deposit
+            return None
+        updater._api = api
+        updater.deposit = deposit
+        return updater
+
+    def test_update_mirrors_add(self):
+        u = self.updater(self.metadata(self.mirrors_rel(self.url('good'))))
+        other = self.url('good') + '?other'
+        mirrors = u.update_mirrors('10.5281/zenodo.12345', add=[other, self.url('good')])
+        self.assertEqual([self.url('good'), other], mirrors)
+        dep = 'deposit/depositions/12345'
+        self.assertEqual([('POST', dep + '/actions/edit'), ('GET', dep), ('PUT', dep),
+                          ('POST', dep + '/actions/publish')], u.calls)
+        related = u.deposit['metadata']['related_identifiers']
+        self.assertEqual('https://github.com/x/y', related[0]['identifier'])
+        self.assertEqual({'identifier': other, 'relation': 'isIdenticalTo', 'scheme': 'url'}, related[-1])
+        # the added mirror was checked by downloading it
+        self.assertEqual(['/good/' + ARCHIVE_NAME + '?other'], self.gets())
+
+    def test_update_mirrors_remove(self):
+        u = self.updater(self.metadata(self.mirrors_rel(self.url('good'), self.url('missing'))))
+        mirrors = u.update_mirrors('10.5281/zenodo.12345', remove=[self.url('missing')])
+        self.assertEqual([self.url('good')], mirrors)
+        self.assertEqual(['https://github.com/x/y', self.url('good')],
+                         [r['identifier'] for r in u.deposit['metadata']['related_identifiers']])
+        self.assertEqual([], self.gets())
+
+    def test_update_mirrors_no_change(self):
+        u = self.updater(self.metadata(self.mirrors_rel(self.url('good'))))
+        self.assertEqual([self.url('good')], u.update_mirrors(
+            '10.5281/zenodo.12345', add=[self.url('good')], remove=[self.url('missing')]))
+        self.assertEqual([], u.calls)
+
+    def test_update_mirrors_failed_check(self):
+        u = self.updater(self.metadata())
+        with self.assertRaises(zenodo_backpack.MirrorCheckFailedException):
+            u.update_mirrors('10.5281/zenodo.12345', add=[self.url('corrupt')])
+        self.assertEqual([], u.calls)
+        # unless checks are turned off
+        u.update_mirrors('10.5281/zenodo.12345', add=[self.url('corrupt')], check=False)
+        self.assertEqual(4, len(u.calls))
+
+    def test_update_mirrors_dry_run(self):
+        u = self.updater(self.metadata())
+        self.assertEqual([self.url('good')], u.update_mirrors(
+            '10.5281/zenodo.12345', add=[self.url('good')], dry_run=True))
+        self.assertEqual([], u.calls)
+
+    def test_update_mirrors_failure_discards_edit(self):
+        dep = 'deposit/depositions/12345'
+        u = self.updater(self.metadata(), fail_on=('POST', dep + '/actions/publish'))
+        with self.assertRaises(zenodo_backpack.ZenodoEditException):
+            u.update_mirrors('10.5281/zenodo.12345', add=[self.url('good')], check=False)
+        self.assertEqual(('POST', dep + '/actions/discard'), u.calls[-1])
+
+    def test_update_mirrors_requires_token(self):
+        with self.assertRaises(zenodo_backpack.ZenodoEditException):
+            zenodo_backpack.ZenodoMirrorUpdater(None)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -102,12 +102,46 @@ if __name__ == '__main__':
                                          action='store_true', default=False)
 
 
+    update_mirrors_description = 'Add or remove mirror URLs in a published Zenodo record, then republish it.\n\n' \
+        'Mirrors are listed as related identifiers with relation "Is identical to" and the mirror URL. Editing a\n' \
+        'published record\'s metadata does not create a new version. Mirrors being added are first checked to serve\n' \
+        'exactly the file in the record (see check-mirrors), and nothing is changed if a check fails.\n\n' \
+        'Requires a Zenodo personal access token with deposit:write and deposit:actions scopes, from an owner of\n' \
+        'the record, given in the ${} environment variable or with --token-file.\n\n'.format(zenodo_backpack.ZENODO_TOKEN_ENV_VAR) + \
+        '\t\tExample use: zenodo_backpack update-mirrors --doi <DOI> --add https://example.org/my.zb.tar.gz'
+    update_mirrors_parser = new_subparser(subparsers, 'update-mirrors', update_mirrors_description)
+    update_mirrors_arguments = update_mirrors_parser.add_argument_group('required arguments')
+    update_mirrors_arguments.add_argument('--doi', help="DOI of Zenodo record.", required=True)
+    update_mirrors_arguments = update_mirrors_parser.add_argument_group('additional arguments (at least one of --add or --remove is required)')
+    update_mirrors_arguments.add_argument('--add', action='append', default=[],
+                                          help="Mirror URL to add (can be given multiple times). Added after any mirrors already listed.")
+    update_mirrors_arguments.add_argument('--remove', action='append', default=[],
+                                          help="Mirror URL to remove (can be given multiple times).")
+    update_mirrors_arguments.add_argument('--version_of_data', '--version-of-data', help="Update this version of the data [default: newest version]",
+                                          default=None)
+    update_mirrors_arguments.add_argument('--token_file', '--token-file', default=None,
+                                          help="File containing a Zenodo personal access token [default: ${} environment variable]".format(zenodo_backpack.ZENODO_TOKEN_ENV_VAR))
+    update_mirrors_arguments.add_argument('--no_check', '--no-check', action='store_true', default=False,
+                                          help="Do not check added mirrors before updating the record. Default: [check]")
+    update_mirrors_arguments.add_argument('--size_only', '--size-only', action='store_true', default=False,
+                                          help="When checking, only compare file size reported by the server, without downloading. Default: [download and compare md5sum]")
+    update_mirrors_arguments.add_argument('--dry_run', '--dry-run', action='store_true', default=False,
+                                          help="Check mirrors and report what would change, without editing the record.")
+    update_mirrors_arguments.add_argument('--api_url', '--api-url', default=zenodo_backpack.ZENODO_API_URL,
+                                          help="Zenodo API URL [default: %(default)s]")
+    update_mirrors_arguments.add_argument('--working_directory', '--working-directory', default=None,
+                                          help="Directory to temporarily download to when checking [default: system temporary directory]")
+    update_mirrors_arguments.add_argument('--bar', help="Show graphical progress bar for download. Default: [do not show]",
+                                          action='store_true', default=False)
+
+
     if (len(sys.argv) == 1 or sys.argv[1] == '-h' or sys.argv[1] == '--help' or sys.argv[1] == 'help'):
         print('\n                ...::: zenodo_backpack ' + zenodo_backpack.__version__ + ' :::...''')
         print('\n\n  General usage:')
         print('    zenodo_backpack create         -> %s' % 'Creates a *.tar.gz zenodo_backpack archive from target directory')
         print('    zenodo_backpack download       -> %s' % 'Given a DOI, downloads file from Zenodo and extracts it to output_directory.')
         print('    zenodo_backpack check-mirrors  -> %s' % 'Check that mirror URLs serve exactly the file in a Zenodo record.')
+        print('    zenodo_backpack update-mirrors -> %s' % 'Add or remove mirror URLs in a published Zenodo record.')
         print('\n\n  Use zenodo_backpack <command> -h for command-specific help.\n')
         sys.exit(0)
 
@@ -146,4 +180,22 @@ if __name__ == '__main__':
         if not results or not all(r.ok for r in results):
             sys.exit(1)
 
-
+    elif args.subparser_name == 'update-mirrors':
+        if not args.add and not args.remove:
+            update_mirrors_parser.error('at least one of --add or --remove is required')
+        if args.token_file:
+            with open(args.token_file) as f:
+                token = f.read().strip()
+        else:
+            token = os.environ.get(zenodo_backpack.ZENODO_TOKEN_ENV_VAR)
+        if not token:
+            update_mirrors_parser.error('a Zenodo personal access token is required, via ${} or --token-file'.format(
+                zenodo_backpack.ZENODO_TOKEN_ENV_VAR))
+        updater = zenodo_backpack.ZenodoMirrorUpdater(token, api_url=args.api_url)
+        mirrors = updater.update_mirrors(
+            args.doi, add=args.add, remove=args.remove, version=args.version_of_data, check=not args.no_check,
+            size_only=args.size_only, dry_run=args.dry_run, progress_bar=args.bar,
+            working_directory=args.working_directory)
+        logging.info('{} mirror(s) {}listed in the record'.format(len(mirrors), 'would be ' if args.dry_run else ''))
+        for m in mirrors:
+            print(m)
